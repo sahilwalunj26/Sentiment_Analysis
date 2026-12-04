@@ -1,3 +1,4 @@
+import html as html_lib
 import os
 import pickle
 
@@ -6,35 +7,61 @@ from flask import Flask, jsonify, request
 app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-
-def load_pickle(name):
-    with open(os.path.join(BASE_DIR, name), "rb") as f:
-        return pickle.load(f)
-
-
-# Load once at startup (not on every request)
-vectorizer = load_pickle("vectorizer.pkl")
-model = load_pickle("sentiment.pkl")
-
-CLASSES = [str(c) for c in model.classes_]  # e.g. ['negative', 'positive']
+SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
 
 # Below this confidence the review is shown as "Mixed" instead of a hard label
 MIXED_THRESHOLD = 60.0
 MAX_CHARS = 5000
 
 
-def find_class(keywords):
-    """Return the index of the class whose label matches one of the keywords."""
-    for i, label in enumerate(CLASSES):
-        if label.strip().lower() in keywords:
-            return i
+def list_repo_files():
+    """Every file Render can see in the deployed repo (used for helpful error messages)."""
+    found = []
+    for root, dirs, files in os.walk(BASE_DIR):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for f in files:
+            found.append(os.path.relpath(os.path.join(root, f), BASE_DIR))
+    return sorted(found)
+
+
+def find_file(name):
+    """Find a file by name anywhere in the repo, ignoring upper/lower case."""
+    for root, dirs, files in os.walk(BASE_DIR):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for f in files:
+            if f.lower() == name.lower():
+                return os.path.join(root, f)
     return None
 
 
-POS_IDX = find_class({"positive", "pos", "1", "1.0", "good", "true"})
-if POS_IDX is None:
-    POS_IDX = len(CLASSES) - 1  # fall back to the last class
+def load_pickle(name):
+    path = find_file(name)
+    if path is None:
+        raise FileNotFoundError(f"{name} was not found in the deployed repo.")
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+vectorizer = None
+model = None
+CLASSES = []
+POS_IDX = 0
+LOAD_ERROR = None
+
+try:
+    vectorizer = load_pickle("vectorizer.pkl")
+    model = load_pickle("sentiment.pkl")
+    CLASSES = [str(c) for c in model.classes_]  # e.g. ['negative', 'positive']
+
+    POS_IDX = len(CLASSES) - 1  # default: last class is "positive"
+    for i, label in enumerate(CLASSES):
+        if label.strip().lower() in {"positive", "pos", "1", "1.0", "good", "true"}:
+            POS_IDX = i
+            break
+except Exception as exc:  # keep the server alive so the problem is visible in the browser
+    LOAD_ERROR = f"{type(exc).__name__}: {exc}"
+    app.logger.error("Model loading failed: %s", LOAD_ERROR)
+    app.logger.error("Files in repo: %s", list_repo_files())
 
 
 def analyze(text):
@@ -42,7 +69,7 @@ def analyze(text):
     proba = model.predict_proba(features)[0]
 
     positive = float(proba[POS_IDX]) * 100
-    negative = 100.0 - positive if len(CLASSES) == 2 else float(sum(proba) - proba[POS_IDX]) * 100
+    negative = 100.0 - positive
 
     if positive >= negative:
         label, confidence = "Positive", positive
@@ -60,13 +87,32 @@ def analyze(text):
     }
 
 
+def error_page():
+    files = "".join(f"<li>{html_lib.escape(f)}</li>" for f in list_repo_files()) or "<li>(none)</li>"
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Setup needed</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:680px;margin:40px auto;padding:0 18px;color:#172033;line-height:1.55}}
+code{{background:#eef1f6;padding:2px 6px;border-radius:6px}}li{{margin:2px 0}}</style></head><body>
+<h1>The model files could not be loaded</h1>
+<p><code>{html_lib.escape(LOAD_ERROR)}</code></p>
+<p>Make sure <code>sentiment.pkl</code> and <code>vectorizer.pkl</code> are committed to your GitHub repo,
+then redeploy. These are the files Render can see:</p>
+<ul>{files}</ul></body></html>"""
+
+
 @app.route("/")
 def home():
+    if LOAD_ERROR:
+        return error_page(), 500
     return HTML
 
 
 @app.route("/predict", methods=["POST"])
 def predict():
+    if LOAD_ERROR:
+        return jsonify({"error": "The model is not loaded on the server yet."}), 503
+
     data = request.get_json(silent=True) or {}
     text = (data.get("review") or "").strip()
 
@@ -77,13 +123,15 @@ def predict():
 
     try:
         return jsonify(analyze(text))
-    except Exception as exc:  # keep the UI friendly if something unexpected happens
+    except Exception:
         app.logger.exception("Prediction failed")
         return jsonify({"error": "Something went wrong while analyzing this review."}), 500
 
 
 @app.route("/health")
 def health():
+    if LOAD_ERROR:
+        return jsonify({"status": "error", "detail": LOAD_ERROR, "files": list_repo_files()}), 500
     return jsonify({"status": "ok"})
 
 
